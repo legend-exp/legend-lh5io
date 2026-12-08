@@ -47,7 +47,7 @@ class LH5Store:
     def __init__(
         self,
         base_path: str | Path = "",
-        keep_open: bool = False,
+        keep_open: bool | int = False,
         locking: bool = False,
         default_mode: str = "r",
     ) -> None:
@@ -67,7 +67,10 @@ class LH5Store:
             be overridden by the `mode` argument in :meth:`read` and :meth:`write`
 
             - ``write_safe`` or ``w``: only proceed with writing if the
-              object does not already exist in the file.
+              object does not already exist in the file or if the object was
+              modified since the file was opened and cached (this can include
+              objects that were modified using a different wo_mode). If the
+              object was created/modified, instead use ``append`` mode.
             - ``append`` or ``a``: append along axis 0 (the first dimension)
               of array-like objects and array-like subfields of structs.
               :class:`~.lgdo.scalar.Scalar` objects get overwritten.
@@ -77,14 +80,6 @@ class LH5Store:
             - ``overwrite_file`` or ``of``: delete file if present prior to
               writing to it if the file is not already open. `write_start` should
               be 0 (it's ignored). Writes to an already-opened file will use ``append``.
-
-            .. attention::
-                ``overwrite_file``'s behavior depends on the ``keep_open`` argument.
-                If ``keep_open=False``, the file will be overwritten every time it
-                is accessed (even for reading!); if ``keep_open=True``, it will be
-                overwritten once. If ``keep_open`` defines a finite cache, if the file
-                is removed from the cache and re-opened, it will be overwritten again!
-
             - ``append_column`` or ``ac``: append fields/columns from an
               :class:`~.lgdo.struct.Struct` `obj` (and derived types such as
               :class:`~.lgdo.table.Table`) only if there is an existing
@@ -92,6 +87,19 @@ class LH5Store:
               If there are matching fields, it errors out. If appending to a
               ``Table`` and the size of the new column is different from the size
               of the existing table, it errors out.
+
+            .. attention::
+                ``write_safe`` and ``overwrite_file`` behaviors depend on the
+                ``keep_open`` argument. If ``keep_open=False``, the file will
+                be reopened every time it is accessed (even for reading!); this
+                means that ``of`` will delete the file, and ``w`` will not allow
+                further modifications to objects. If ``keep_open=True``, the
+                ``of`` overwrite will only happen on the first access, and subsequent
+                accesses will allow modifications to objects written while file stays
+                open in ``w``. If ``keep_open`` defines a finite cache, if the
+                file is removed from the cache and re-opened, it will be overwritten
+                in ``of`` and modifications disallowed in ``w``!
+
 
         """
         self.base_path = Path(os.path.expandvars(base_path)).resolve()
@@ -101,7 +109,7 @@ class LH5Store:
 
         self.keep_open = keep_open
         self.locking = locking
-        self.files = OrderedDict()
+        self._file_cache = OrderedDict()
         self.default_mode = utils.normalize_womode(default_mode)
 
     def gimme_file(
@@ -137,7 +145,7 @@ class LH5Store:
         if mode is None:
             if self.default_mode == "r":
                 mode = "r"
-            elif self.default_mode == "of" and full_path not in self.files:
+            elif self.default_mode == "of" and full_path not in self._file_cache:
                 mode = "w"
             else:
                 mode = "a"
@@ -145,9 +153,9 @@ class LH5Store:
         if mode == "r":
             file_kwargs["locking"] = self.locking
 
-        if full_path in self.files:
-            self.files.move_to_end(full_path)
-            return self.files[full_path]
+        if full_path in self._file_cache:
+            self._file_cache.move_to_end(full_path)
+            return self._file_cache[full_path][0]
 
         file_exists = full_path.exists()
         if mode != "r":
@@ -185,11 +193,46 @@ class LH5Store:
                 raise LH5DecodeError(oe, full_path) from oe
 
         if self.keep_open:
-            if self.keep_open is not True and len(self.files) >= self.keep_open:
-                self.files.popitem(last=False)[1].close()
-            self.files[full_path] = h5f
+            if self.keep_open is not True and len(self._file_cache) >= self.keep_open:
+                self._file_cache.popitem(last=False)[1][0].close()
+            self._file_cache[full_path] = (h5f, set())
 
         return h5f
+
+    def _is_modified(
+        self, file_path: str | Path | h5py.File, name: str, group: str | h5py.Group
+    ) -> bool:
+        """Check if a group or dataset has been modified using the file cache. This is
+        used to enable multiple write operations to a newly created object in ``w`` mode"""
+        if isinstance(file_path, h5py.File):
+            file_path = file_path.filename
+
+        lh5_file = str(Path(file_path))
+        full_path = self.base_path.joinpath(lh5_file)
+        if full_path not in self._file_cache:
+            return False
+
+        name = name.strip("/ ")
+        group = (group.name if isinstance(group, h5py.Group) else group).strip("/ ")
+        obj_name = f"{group}/{name}" if group else name
+        return obj_name in self._file_cache[full_path][1]
+
+    def _set_modified(
+        self, file_path: str | Path | h5py.File, name: str, group: str | h5py.Group
+    ) -> None:
+        """Mark a group or dataset as modified in the file cache."""
+        if isinstance(file_path, h5py.File):
+            file_path = file_path.filename
+
+        lh5_file = str(Path(file_path))
+        full_path = self.base_path.joinpath(lh5_file)
+        if full_path not in self._file_cache:
+            return
+
+        name = name.strip("/ ")
+        group = (group.name if isinstance(group, h5py.Group) else group).strip("/ ")
+        obj_name = f"{group}/{name}" if group else name
+        self._file_cache[full_path][1].add(obj_name)
 
     def gimme_group(
         self,
@@ -285,11 +328,16 @@ class LH5Store:
         if wo_mode is None:
             wo_mode = self.default_mode
             if wo_mode == "r" or (
-                wo_mode == "of" and self.base_path.joinpath(lh5_file) in self.files
+                wo_mode == "of"
+                and self.base_path.joinpath(lh5_file) in self._file_cache
             ):
                 wo_mode = "a"
         if wo_mode == "of":
             write_start = 0
+
+        # If group/dataset has been modified, switch to append to allow further modifications
+        if wo_mode == "w" and self._is_modified(lh5_file, name, group):
+            wo_mode = "a"
 
         # "mode" is for the h5df.File and wo_mode is for this function
         # In hdf5, 'a' is really "modify" -- in addition to appending, you can
@@ -302,7 +350,7 @@ class LH5Store:
             for k in h5py_kwargs & signature(h5py.File).parameters.keys()
         }
 
-        return _serializers._h5_write_lgdo(
+        result = _serializers._h5_write_lgdo(
             obj,
             name,
             self.gimme_file(
@@ -315,6 +363,8 @@ class LH5Store:
             write_start=write_start,
             **h5py_kwargs,
         )
+        self._set_modified(lh5_file, name, group)
+        return result
 
     def write_view(
         self,
@@ -342,11 +392,16 @@ class LH5Store:
         if wo_mode is None:
             wo_mode = self.default_mode
             if wo_mode == "r" or (
-                wo_mode == "of" and self.base_path.joinpath(lh5_file) in self.files
+                wo_mode == "of"
+                and self.base_path.joinpath(lh5_file) in self._file_cache
             ):
                 wo_mode = "a"
         if wo_mode == "of":
             write_start = 0
+
+        # If group/dataset has been modified, switch to append to allow further modifications
+        if wo_mode == "w" and self._is_modified(lh5_file, name, group):
+            wo_mode = "a"
 
         # "mode" is for the h5df.File and wo_mode is for this function
         # In hdf5, 'a' is really "modify" -- in addition to appending, you can
@@ -364,7 +419,7 @@ class LH5Store:
             lh5_file, mode=mode, page_buffer=page_buffer, **file_kwargs
         )
 
-        return _serializers._h5_write_view(
+        result = _serializers._h5_write_view(
             target,
             entries,
             name,
@@ -378,6 +433,8 @@ class LH5Store:
             write_start=write_start,
             **h5py_kwargs,
         )
+        self._set_modified(lh5_file, name, group)
+        return result
 
     def close(self, lh5_file: str | None = None) -> None:
         """Close a file in the store and remove from cache.
@@ -386,14 +443,14 @@ class LH5Store:
         """
 
         if lh5_file is None:
-            for h5f in self.files.values():
+            for h5f, _ in self._file_cache.values():
                 h5f.close()
-            self.files.clear()
+            self._file_cache.clear()
         else:
             full_path = self.base_path.joinpath(lh5_file)
-            if full_path in self.files:
-                self.files[full_path].close()
-                del self.files[full_path]
+            if full_path in self._file_cache:
+                self._file_cache[full_path][0].close()
+                del self._file_cache[full_path]
 
     def __enter__(self):
         return self

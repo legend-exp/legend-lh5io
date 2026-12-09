@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import awkward as ak
 import h5py
@@ -24,28 +25,28 @@ def test_gimme_file(lgnd_file, tmptestdir):
         full_path = store.base_path / lgnd_file
         f = store.gimme_file(lgnd_file)
         assert isinstance(f, h5py.File)
-        assert store.files[full_path] == f
+        assert store._file_cache[full_path][0] == f
 
         with pytest.raises(FileNotFoundError):
             store.gimme_file("non-existent-file")
 
     # leaving the context should clear the cache
-    assert full_path not in store.files
+    assert full_path not in store._file_cache
 
     # no caching if keep_open is False
     with lh5.LH5Store(keep_open=False) as store:
         f = store.gimme_file(lgnd_file)
         assert isinstance(f, h5py.File)
-        assert full_path not in store.files
+        assert full_path not in store._file_cache
 
     # test cache
     files = [tmptestdir / f"test-cache{i}.lh5" for i in range(3)]
     with lh5.LH5Store(keep_open=2, default_mode="of") as store:
         for file in files:
             f = store.gimme_file(file)
-        assert files[0] not in store.files
-        assert files[1] in store.files
-        assert files[2] in store.files
+        assert files[0] not in store._file_cache
+        assert files[1] in store._file_cache
+        assert files[2] in store._file_cache
 
 
 def test_close_file(lgnd_file):
@@ -54,15 +55,15 @@ def test_close_file(lgnd_file):
 
     f = store.gimme_file(lgnd_file)
     assert isinstance(f, h5py.File)
-    assert store.files[full_path] == f
+    assert store._file_cache[full_path][0] == f
     store.close(lgnd_file)
     assert not f.id.valid
-    assert full_path not in store.files
+    assert full_path not in store._file_cache
 
     f = store.gimme_file(lgnd_file)
     store.close()
     assert not f.id.valid
-    assert full_path not in store.files
+    assert full_path not in store._file_cache
 
     with lh5.LH5Store(keep_open=True) as st:
         f = st.gimme_file(lgnd_file)
@@ -219,51 +220,130 @@ def test_write_objects(tmptestdir):
 
 
 def test_write_safe(tmptestdir):
+    out_file = Path(f"{tmptestdir}/tmp-pygama-write_safe_store.lh5")
     # write_safe should create new file
-    lh5_st = lh5.LH5Store()
-    struct = lgdo.Struct()
-    struct.add_field("scalar", lgdo.Scalar(value=10, attrs={"sth": 1}))
-    lh5_st.write(
-        struct,
-        "struct",
-        f"{tmptestdir}/tmp-pygama-write_safe_store.lh5",
-        group="/data",
-        start_row=1,
-        n_rows=3,
-        wo_mode="w",
-    )
-    assert lh5.ls(f"{tmptestdir}/tmp-pygama-write_safe_store.lh5")
-
-    # write_safe should add a new group to an existing file
-    lh5_st = lh5.LH5Store()
-    struct = lgdo.Struct()
-    struct.add_field("scalar", lgdo.Scalar(value=10, attrs={"sth": 1}))
-    lh5_st.write(
-        struct,
-        "struct2",
-        f"{tmptestdir}/tmp-pygama-write_safe_store.lh5",
-        group="/data",
-        start_row=1,
-        n_rows=3,
-        wo_mode="w",
-    )
-    assert lh5.ls(f"{tmptestdir}/tmp-pygama-write_safe_store.lh5", "data/") == [
-        "data/struct",
-        "data/struct2",
-    ]
-
-    # write_safe should not allow writing to existing dataset
-    lh5_st = lh5.LH5Store()
-    with pytest.raises(lh5.io.exceptions.LH5EncodeError):
+    with lh5.LH5Store(keep_open=True, default_mode="w") as lh5_st:
+        struct = lgdo.Struct()
+        struct.add_field("ar", lgdo.Array(nda=np.arange(10), attrs={"sth": 1}))
         lh5_st.write(
             struct,
             "struct",
-            f"{tmptestdir}/tmp-pygama-write_safe_store.lh5",
+            out_file,
             group="/data",
-            start_row=1,
-            n_rows=3,
-            wo_mode="w",
         )
+        ar = lh5_st.read("data/struct/ar", out_file)
+        assert np.array_equal(ar.nda, np.arange(10))
+        assert ar.attrs["sth"] == 1
+
+        # write_safe should add a new group to an existing file
+        struct = lgdo.Struct()
+        struct.add_field("ar", lgdo.Array(nda=np.arange(5), attrs={"sth": 1}))
+        lh5_st.write(
+            struct,
+            "struct2",
+            out_file,
+            group="/data",
+        )
+        ar = lh5_st.read("data/struct2/ar", out_file)
+        assert np.array_equal(ar.nda, np.arange(5))
+        assert ar.attrs["sth"] == 1
+
+        # write_safe should modify a dataset created in this context
+        struct = lgdo.Struct()
+        struct.add_field("ar", lgdo.Array(nda=np.arange(5, 10)))
+        lh5_st.write(
+            struct,
+            "struct2",
+            out_file,
+            group="/data",
+        )
+        ar = lh5_st.read("data/struct2/ar", out_file)
+        assert np.array_equal(ar.nda, np.arange(10))
+
+        # write_safe should write + modify a view created in this context
+        lh5_st.write_view(
+            "/data/struct2/ar",
+            np.array([2, 4]),
+            "view",
+            out_file,
+            group="/data",
+        )
+        ar = lh5_st.read("data/view", out_file)
+        assert np.array_equal(ar.nda, np.array([2, 4]))
+
+        lh5_st.write_view(
+            "/data/struct2/ar",
+            np.array([5, 7]),
+            "view",
+            out_file,
+            group="/data",
+        )
+        ar = lh5_st.read("data/view", out_file)
+        assert np.array_equal(ar.nda, np.array([2, 4, 5, 7]))
+
+    # write_safe should open existing file
+    with lh5.LH5Store(keep_open=True, default_mode="w") as lh5_st:
+        # file should be same as before...
+        ar = lh5_st.read("data/struct/ar", out_file)
+        assert np.array_equal(ar.nda, np.arange(10))
+        assert ar.attrs["sth"] == 1
+        ar = lh5_st.read("data/struct2/ar", out_file)
+        assert np.array_equal(ar.nda, np.arange(10))
+        assert ar.attrs["sth"] == 1
+
+        # write_safe should create new object in file
+        struct = lgdo.Struct()
+        struct.add_field("ar", lgdo.Array(nda=np.arange(10), attrs={"sth": 1}))
+        lh5_st.write(
+            struct,
+            "struct3",
+            out_file,
+            group="/data",
+        )
+        ar = lh5_st.read("data/struct3/ar", out_file)
+        assert np.array_equal(ar.nda, np.arange(10))
+        assert ar.attrs["sth"] == 1
+
+        # write_safe should error on trying to modify existing object
+        with pytest.raises(lh5.io.exceptions.LH5EncodeError):
+            lh5_st.write(
+                struct,
+                "struct",
+                out_file,
+                group="/data",
+                wo_mode="w",
+            )
+        ar = lh5_st.read("data/struct/ar", out_file)
+        assert np.array_equal(ar.nda, np.arange(10))
+        assert ar.attrs["sth"] == 1
+
+        # write_safe should error on trying to modify existing view
+        with pytest.raises(lh5.io.exceptions.LH5EncodeError):
+            lh5_st.write_view(
+                "/data/struct2/ar",
+                np.array([8, 9]),
+                "view",
+                out_file,
+                group="/data",
+            )
+        ar = lh5_st.read("data/view", out_file)
+        assert np.array_equal(ar.nda, np.array([2, 4, 5, 7]))
+
+    # test that the caching works correctly with different permutations of group/name
+    with lh5.LH5Store(keep_open=True, default_mode="w") as lh5_st:
+        struct = lgdo.Struct({"ar": lgdo.Array(nda=np.arange(10))})
+        lh5_st.write(struct, "struct4", out_file, group="/data/")
+        lh5_st.write(struct, "struct4/", out_file, group="data")
+        lh5_st.write(struct, "/data/struct4/", out_file)
+        lh5_st.write(struct, "struct4", out_file, group="data")
+        lh5_st.write(
+            struct,
+            "struct4",
+            out_file,
+            group=lh5_st.gimme_file(out_file)["data"],
+        )
+
+        assert lh5_st._file_cache[out_file][1] == {"data/struct4"}
 
 
 def test_read_n_rows(lh5_file):

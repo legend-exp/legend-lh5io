@@ -1078,6 +1078,22 @@ def test_read_lgnd_waveform_table_fancy_idx(lgnd_file):
     assert lh5_obj2 == lh5_obj[2:5]
 
 
+def test_read_waveform_table_attrs_into_buffer(tmptestdir):
+    wft = lgdo.WaveformTable(
+        t0=np.zeros(5), dt=np.ones(5), values=np.ones((5, 10)), attrs={"units": "ADC"}
+    )
+    path = f"{tmptestdir}/wftable_attrs.lh5"
+    lh5.write(lgdo.Table({"waveform": wft}), "raw", path, wo_mode="of")
+
+    buf = lh5.read("raw/waveform", path, n_rows=3)
+    assert isinstance(buf, types.WaveformTable)
+    assert buf.attrs["units"] == "ADC"
+
+    buf = lh5.read("raw/waveform", path, start_row=3, obj_buf=buf, obj_buf_start=3)
+    assert len(buf) == 5
+    assert buf.attrs["units"] == "ADC"
+
+
 def test_read_compressed_lgnd_waveform_table(lgnd_file, enc_lgnd_file):
     store = lh5.LH5Store()
     wft = store.read("/geds/raw/waveform", enc_lgnd_file)

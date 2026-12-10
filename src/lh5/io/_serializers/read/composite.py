@@ -400,7 +400,10 @@ def _h5_read_table(
             and "values" in col_dict
         ):
             table = WaveformTable(
-                t0=col_dict["t0"], dt=col_dict["dt"], values=col_dict["values"]
+                t0=col_dict["t0"],
+                dt=col_dict["dt"],
+                values=col_dict["values"],
+                attrs=attrs,
             )
         else:
             table = Table(col_dict=col_dict, attrs=attrs)
